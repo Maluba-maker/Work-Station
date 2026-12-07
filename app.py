@@ -13,7 +13,7 @@ from datetime import datetime
 # ============================================================
 
 st.set_page_config(
-    page_title="Maluz Signal Engine V2.5",
+    page_title="Maluz Signal Engine V3",
     layout="wide"
 )
 
@@ -85,10 +85,10 @@ with st.sidebar:
         st.session_state.pop("login_password", None)
         st.rerun()
 
-st.title("🔹 Maluz Signal Engine V2.5")
+st.title("🔹 Maluz Signal Engine V3")
 st.caption(
     "Vision Diagnostic • Candle Geometry • OHLC Reconstruction "
-    "• Structural Validation • BUY / SELL SIGNAL ENGINE"
+    "• Structural Validation • Hybrid Market Intelligence"
 )
 
 # ============================================================
@@ -17100,6 +17100,219 @@ def predict_next_candle(candles, sequence=None, setup_analysis=None):
 
 
 # ============================================================
+# V3 HYBRID MARKET INTELLIGENCE LAYER
+# ============================================================
+# This layer does not replace candle reconstruction, BOS/CHoCH,
+# the existing regime detector, or the legacy next-candle model.
+# It interprets their evidence as a market narrative, checks
+# agreement/contradiction, and may abstain with NO TRADE.
+#
+# Important: this is a deterministic local reasoning layer, not
+# an external LLM. Every conclusion is traceable to measured inputs.
+# ============================================================
+
+def build_market_narrative(candles, sequence=None, setup_analysis=None,
+                           prediction_result=None, regime_result=None):
+    """Create a traceable market story from reconstructed chart evidence."""
+    sequence = sequence or {}
+    setup_analysis = setup_analysis or {}
+    prediction_result = prediction_result or {}
+    regime_result = regime_result or {}
+
+    if candles is None or len(candles) < 8:
+        return {
+            "phase": "INSUFFICIENT DATA",
+            "control": "UNKNOWN",
+            "narrative": ["At least 8 reconstructed candles are required for the V3 narrative assessment."],
+            "facts": [], "decision": "NO TRADE", "confidence": "LOW",
+            "confidence_score": 0.0, "candidate": "UNKNOWN",
+            "blockers": ["Insufficient candle history."],
+            "support_distance": None, "resistance_distance": None,
+        }
+
+    recent = list(candles[-12:])
+    def n(c, key, default=0.0):
+        try:
+            value = float(c.get(key, default))
+            return value if np.isfinite(value) else default
+        except (TypeError, ValueError):
+            return default
+
+    # Screenshot coordinates are inverted: smaller Y = higher market price.
+    closes = [n(c, "close") for c in recent]
+    ranges = [max(n(c, "height", 1.0), 1.0) for c in recent]
+    scale = max(float(np.median(ranges)), 1.0)
+    directions = []
+    for c in recent:
+        colour = str(c.get("color", "")).upper()
+        if colour == "GREEN": directions.append(1)
+        elif colour == "RED": directions.append(-1)
+        else:
+            body = n(c, "body_height")
+            directions.append(1 if body < 0 else -1 if body > 0 else 0)
+
+    last6 = [d for d in directions[-6:] if d]
+    up_count = sum(d == 1 for d in last6)
+    down_count = sum(d == -1 for d in last6)
+    # Positive price movement is an upward move, despite inverted image Y.
+    displacement_up = closes[0] - closes[-1]
+    recent_up = closes[-4] - closes[-1]
+    control = "BUYERS" if displacement_up > 0.35 * scale else "SELLERS" if displacement_up < -0.35 * scale else "BALANCED"
+
+    # Locate simple close-based turning points. These are descriptive pivots,
+    # not a replacement for the validated swing engine.
+    peaks, troughs = [], []
+    for i in range(1, len(closes) - 1):
+        if closes[i] < closes[i-1] and closes[i] <= closes[i+1]:
+            peaks.append((i, closes[i]))  # local price high (low screen Y)
+        if closes[i] > closes[i-1] and closes[i] >= closes[i+1]:
+            troughs.append((i, closes[i]))  # local price low (high screen Y)
+
+    lower_high = (len(peaks) >= 2 and peaks[-1][1] > peaks[-2][1] + 0.15 * scale)
+    higher_high = (len(peaks) >= 2 and peaks[-1][1] < peaks[-2][1] - 0.15 * scale)
+    lower_low = (len(troughs) >= 2 and troughs[-1][1] > troughs[-2][1] + 0.15 * scale)
+    higher_low = (len(troughs) >= 2 and troughs[-1][1] < troughs[-2][1] - 0.15 * scale)
+
+    structural_bias = str(sequence.get("structural_bias", setup_analysis.get("structural_bias", "UNKNOWN"))).upper()
+    latest_event = sequence.get("structural_latest_event", setup_analysis.get("structural_latest_event", ""))
+    if isinstance(latest_event, dict):
+        latest_event_text = str(latest_event.get("event", latest_event))
+    else:
+        latest_event_text = str(latest_event or "No current structural event supplied")
+    regime = str(regime_result.get("regime", prediction_result.get("regime", "UNKNOWN")))
+
+    narrative = []
+    if control == "BUYERS":
+        narrative.append("Across the visible window, price has made net upward progress; buyers have the broader-window advantage.")
+    elif control == "SELLERS":
+        narrative.append("Across the visible window, price has made net downward progress; sellers have the broader-window advantage.")
+    else:
+        narrative.append("The visible window has made little net progress; neither side has clear broad-window control.")
+
+    if lower_high and lower_low:
+        phase = "BEARISH STRUCTURE DEVELOPING"
+        narrative.append("Recent close-based pivots show a lower high and a lower low: sellers are progressively gaining ground.")
+    elif higher_high and higher_low:
+        phase = "BULLISH STRUCTURE DEVELOPING"
+        narrative.append("Recent close-based pivots show a higher high and a higher low: buyers are progressively gaining ground.")
+    elif lower_high:
+        phase = "BEARISH RECOVERY FAILURE / LOWER HIGH"
+        narrative.append("The latest detected pivot high is lower than the preceding pivot high; the recovery has not reclaimed prior strength.")
+    elif higher_low:
+        phase = "BULLISH DEFENCE / HIGHER LOW"
+        narrative.append("The latest detected pivot low is higher than the preceding pivot low; buyers are defending at a higher area.")
+    else:
+        phase = "TRANSITION / UNCONFIRMED"
+        narrative.append("The recent pivots do not yet establish a clean higher-high/higher-low or lower-high/lower-low sequence.")
+
+    if "BEAR" in structural_bias:
+        narrative.append(f"The validated structural engine reports bearish bias ({structural_bias}).")
+    elif "BULL" in structural_bias:
+        narrative.append(f"The validated structural engine reports bullish bias ({structural_bias}).")
+    else:
+        narrative.append(f"The validated structural bias is {structural_bias}; structural direction is not decisive.")
+    if latest_event_text and latest_event_text != "No current structural event supplied":
+        narrative.append(f"Latest structural event supplied by V2.5: {latest_event_text}.")
+
+    if recent_up > 0.25 * scale:
+        narrative.append("The last four candles show short-term upward pressure.")
+    elif recent_up < -0.25 * scale:
+        narrative.append("The last four candles show short-term downward pressure.")
+    else:
+        narrative.append("The last four candles show limited directional displacement.")
+
+    # Position within the visible range. Smaller Y is higher price.
+    visible_top = min(n(c, "low", n(c, "close")) for c in recent)
+    visible_bottom = max(n(c, "high", n(c, "close")) for c in recent)
+    visible_span = max(visible_bottom - visible_top, 1.0)
+    current_y = closes[-1]
+    support_distance = max(0.0, (visible_bottom - current_y) / visible_span)
+    resistance_distance = max(0.0, (current_y - visible_top) / visible_span)
+    near_support = support_distance <= 0.18
+    near_resistance = resistance_distance <= 0.18
+
+    candidate = str(prediction_result.get("prediction", "UNKNOWN")).upper()
+    if candidate not in ("UP", "DOWN"):
+        candidate = "UNKNOWN"
+    candidate_trade = "BUY" if candidate == "UP" else "SELL" if candidate == "DOWN" else "NO TRADE"
+    blockers = []
+    agreements = 0
+    disagreements = 0
+
+    if candidate_trade == "BUY":
+        if "BULL" in structural_bias: agreements += 1
+        elif "BEAR" in structural_bias: disagreements += 1; blockers.append("Validated structural bias opposes a BUY.")
+        if control == "BUYERS": agreements += 1
+        elif control == "SELLERS": disagreements += 1; blockers.append("Broader visible price displacement favours sellers.")
+        if higher_high or higher_low: agreements += 1
+        if lower_high or lower_low: disagreements += 1; blockers.append("Recent pivot structure contains bearish evidence.")
+        if near_resistance: disagreements += 1; blockers.append("Price is close to the visible range high/resistance area.")
+    elif candidate_trade == "SELL":
+        if "BEAR" in structural_bias: agreements += 1
+        elif "BULL" in structural_bias: disagreements += 1; blockers.append("Validated structural bias opposes a SELL.")
+        if control == "SELLERS": agreements += 1
+        elif control == "BUYERS": disagreements += 1; blockers.append("Broader visible price displacement favours buyers.")
+        if lower_high or lower_low: agreements += 1
+        if higher_high or higher_low: disagreements += 1; blockers.append("Recent pivot structure contains bullish evidence.")
+        if near_support: disagreements += 1; blockers.append("Price is close to the visible range low/support area.")
+
+    reliability_score = float(prediction_result.get("reliability_score", 0.0) or 0.0)
+    directional_score = abs(float(prediction_result.get("net_score", 0.0) or 0.0))
+    confidence_score = max(0.0, min(100.0,
+        reliability_score * 0.55 + min(directional_score, 40.0) * 0.65
+        + agreements * 5.0 - disagreements * 9.0
+    ))
+
+    if regime == "UNSTABLE / HIGH VOLATILITY":
+        blockers.append("High-volatility regime: next-candle direction is less dependable.")
+    if regime == "RANGING / CHOPPY":
+        blockers.append("Choppy regime: directional follow-through is less dependable.")
+    if candidate_trade == "NO TRADE":
+        blockers.append("The underlying next-candle model did not return a usable direction.")
+    if directional_score < 11:
+        blockers.append("Directional evidence is weak (below the V3 minimum threshold).")
+    if disagreements >= 2:
+        blockers.append("Multiple independent evidence groups contradict the candidate direction.")
+
+    # V3 is allowed to abstain. This is intentional; it does not force a trade.
+    if (candidate_trade == "NO TRADE" or directional_score < 11 or
+        reliability_score < 40 or disagreements >= 2 or
+        (regime == "UNSTABLE / HIGH VOLATILITY" and confidence_score < 65)):
+        decision = "NO TRADE"
+    else:
+        decision = candidate_trade
+
+    if decision == "BUY":
+        narrative.append("The evidence leans bullish, and no hard V3 abstention rule has been triggered.")
+    elif decision == "SELL":
+        narrative.append("The evidence leans bearish, and no hard V3 abstention rule has been triggered.")
+    else:
+        narrative.append("The evidence is too weak or conflicted for a responsible directional call; stand aside.")
+
+    if confidence_score >= 70: confidence_label = "STRONGER EVIDENCE"
+    elif confidence_score >= 50: confidence_label = "MODERATE EVIDENCE"
+    else: confidence_label = "WEAK EVIDENCE"
+
+    facts = [
+        ("Market control", control), ("Narrative phase", phase),
+        ("Structural bias", structural_bias), ("Regime", regime),
+        ("Bullish candles in last six", up_count),
+        ("Bearish candles in last six", down_count),
+        ("Evidence agreements", agreements), ("Evidence conflicts", disagreements),
+    ]
+    return {
+        "phase": phase, "control": control, "narrative": narrative,
+        "facts": facts, "decision": decision, "candidate": candidate_trade,
+        "confidence": confidence_label, "confidence_score": round(confidence_score, 1),
+        "blockers": blockers, "agreements": agreements,
+        "disagreements": disagreements,
+        "support_distance": round(support_distance, 3),
+        "resistance_distance": round(resistance_distance, 3),
+        "regime": regime,
+    }
+
+
+# ============================================================
 # MARKET REGIME DETECTOR + PREDICTION JOURNAL
 # ============================================================
 
@@ -17644,6 +17857,41 @@ if (
             regime_result["reason"] +
             f" Relative latest candle range: {regime_result['relative_latest_range']:.2f}x median."
         )
+
+        # V3 HYBRID MARKET INTELLIGENCE: narrative + contradiction-aware decision.
+        narrative_result = build_market_narrative(
+            st.session_state.get("candles", []),
+            sequence,
+            setup_analysis,
+            prediction_result,
+            regime_result,
+        )
+        st.divider()
+        st.subheader("🧠 V3 Market Intelligence — The Market Story")
+        st.write(f"**Market phase:** {narrative_result['phase']}")
+        st.write(f"**Market control:** {narrative_result['control']}")
+        for narrative_line in narrative_result["narrative"]:
+            st.write(f"• {narrative_line}")
+
+        v3_col1, v3_col2, v3_col3 = st.columns(3)
+        v3_col1.metric("V3 Decision", narrative_result["decision"])
+        v3_col2.metric("Evidence Quality", narrative_result["confidence"])
+        v3_col3.metric("Evidence Score", f"{narrative_result['confidence_score']:.1f}/100")
+        if narrative_result["decision"] == "BUY":
+            st.success("V3 directional preference: BUY")
+        elif narrative_result["decision"] == "SELL":
+            st.error("V3 directional preference: SELL")
+        else:
+            st.warning("V3 decision: NO TRADE — wait for clearer evidence")
+        with st.expander("V3 evidence audit", expanded=True):
+            for fact_label, fact_value in narrative_result["facts"]:
+                st.write(f"**{fact_label}:** {fact_value}")
+            if narrative_result["blockers"]:
+                st.write("**Reasons to hesitate / decision blockers:**")
+                for blocker in narrative_result["blockers"]:
+                    st.write(f"• {blocker}")
+            st.caption("V3 evidence score is a heuristic quality score, not a win probability. The narrative layer is deterministic and auditable; it does not use a language model or learn from outcomes yet.")
+
         render_prediction_testing_panel(
             prediction_result,
             regime_result,
